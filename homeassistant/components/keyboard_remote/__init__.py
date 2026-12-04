@@ -122,6 +122,17 @@ def get_key_names(codes: Iterable[int]) -> dict[int, str | None]:
     return names
 
 
+def _repeats_held_keys(dev: InputDevice) -> bool:
+    """Return whether the kernel repeats the device's held keys (runs in executor)."""
+    try:
+        repeat = dev.repeat
+    # evdev raises a SystemError for a device without autorepeat
+    except OSError, SystemError:
+        return False
+    _LOGGER.debug("%s repeats held keys after %s ms", dev.name, repeat.delay)
+    return True
+
+
 DATA_MANAGER: HassKey[KeyboardRemoteManager] = HassKey(DOMAIN)
 
 _DEVICE_ID_GROUP = "Device description"
@@ -877,6 +888,8 @@ class DeviceHandler:
         ) = None
         self._key_listeners: list[Callable[[int, int], None]] = []
         self._connection_listeners: list[CALLBACK_TYPE] = []
+        # Whether the device repeats the events of a held key, as last seen
+        self.autorepeat: bool | None = None
         # The options flow reloads the entry, so these cannot change while
         # this handler exists.
         options = entry.options
@@ -912,7 +925,7 @@ class DeviceHandler:
 
     @callback
     def async_add_connection_listener(self, listener: CALLBACK_TYPE) -> CALLBACK_TYPE:
-        """Call the listener when the device connects or disconnects."""
+        """Call the listener when the device is ready to be read or disconnects."""
         self._connection_listeners.append(listener)
 
         @callback
@@ -1026,7 +1039,6 @@ class DeviceHandler:
                 CONF_DEVICE_NAME: dev.name,
             },
         )
-        self._async_connection_changed()
         _LOGGER.debug("Connected %s", dev.name)
 
     async def async_device_stop_monitoring(
@@ -1132,6 +1144,10 @@ class DeviceHandler:
                 _LOGGER.debug(
                     "Start non-exclusive monitoring of %s (%s)", dev.name, dev.path
                 )
+            self.autorepeat = await self.hass.async_add_executor_job(
+                _repeats_held_keys, dev
+            )
+            self._async_connection_changed()
             async for event in dev.async_read_loop():
                 if event.type == ecodes.EV_KEY:
                     if event.value in self._key_values:

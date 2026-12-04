@@ -201,6 +201,16 @@ class _Handle:
         """Return the file descriptor, -1 once closed like evdev."""
         return self._fd
 
+    @property
+    def repeat(self) -> SimpleNamespace:
+        """Return the repeat settings, failing like evdev if the device has none."""
+        if not self._dev.autorepeat:
+            raise SystemError(
+                "<built-in function ioctl_EVIOCGREP> returned NULL "
+                "without setting an exception"
+            )
+        return SimpleNamespace(delay=250, repeat=33)
+
     def capabilities(self) -> dict[int, list[int]]:
         """Return the device's capabilities."""
         return self._dev.capabilities()
@@ -306,9 +316,10 @@ class FakeInput:
         bustype: int = BUS_USB,
         uniq: str = "",
         read_only: bool = False,
+        autorepeat: bool = False,
     ) -> MagicMock:
         """Add a device that is present before setup, without any events."""
-        dev = self._make_device(path, name, sends_keys, bustype, uniq)
+        dev = self._make_device(path, name, sends_keys, bustype, uniq, autorepeat)
         self.devices[path] = dev
         if read_only:
             self.read_only.add(path)
@@ -321,7 +332,13 @@ class FakeInput:
         self.devices[path] = None
 
     async def plug(
-        self, path: str, name: str, *, link: str | None = None, uniq: str = ""
+        self,
+        path: str,
+        name: str,
+        *,
+        link: str | None = None,
+        uniq: str = "",
+        autorepeat: bool = False,
     ) -> MagicMock:
         """Plug in a device in the order udev reports it.
 
@@ -329,7 +346,7 @@ class FakeInput:
         after they were handled, together with its directory for the first
         link, and is otherwise renamed into place.
         """
-        dev = self._make_device(path, name, True, BUS_USB, uniq)
+        dev = self._make_device(path, name, True, BUS_USB, uniq, autorepeat)
         self.devices[path] = dev
         self._emit(os.path.basename(path), Mask.CREATE)
         self._emit(os.path.basename(path), Mask.ATTRIB)
@@ -493,7 +510,13 @@ class FakeInput:
         )
 
     def _make_device(
-        self, path: str, name: str, sends_keys: bool, bustype: int, uniq: str
+        self,
+        path: str,
+        name: str,
+        sends_keys: bool,
+        bustype: int,
+        uniq: str,
+        autorepeat: bool = False,
     ) -> MagicMock:
         dev = MagicMock()
         dev.name = name
@@ -503,6 +526,7 @@ class FakeInput:
         dev.ungrab = DeviceCall(self)
         dev.close = DeviceCall(self)
         dev.capabilities.return_value = {EV_KEY if sends_keys else EV_SW: [30]}
+        dev.autorepeat = autorepeat
         dev.info.bustype = bustype
         dev.read_queue = asyncio.Queue()
 

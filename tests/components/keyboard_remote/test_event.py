@@ -6,18 +6,23 @@ import pytest
 from pytest_homeassistant.common import (
     MockConfigEntry,
     async_capture_events,
+    mock_restore_cache,
     snapshot_platform,
 )
 from syrupy.assertion import SnapshotAssertion
 
-from homeassistant.components.event import ButtonEventType, EventEntityStateAttribute
+from homeassistant.components.event import (
+    ButtonEventType,
+    EventEntityCapabilityAttribute,
+    EventEntityStateAttribute,
+)
 from homeassistant.components.keyboard_remote.const import (
     CONF_KEYS,
     EVENT_KEYBOARD_REMOTE_COMMAND_RECEIVED,
     KEY_VALUE,
 )
 from homeassistant.const import EVENT_STATE_CHANGED, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import entity_registry as er
 
 from .conftest import (
@@ -38,6 +43,13 @@ KEY_DOWN = KEY_VALUE["key_down"]
 KEY_HOLD = KEY_VALUE["key_hold"]
 KEY_UP = KEY_VALUE["key_up"]
 
+PRESS_EVENT_TYPES = [ButtonEventType.PRESS_START, ButtonEventType.PRESS_END]
+ALL_EVENT_TYPES = [
+    *PRESS_EVENT_TYPES,
+    ButtonEventType.LONG_PRESS_START,
+    ButtonEventType.LONG_PRESS_END,
+]
+
 
 @pytest.fixture
 def mock_config_entry(
@@ -56,16 +68,34 @@ def mock_config_entry(
 
 
 @pytest.fixture
+def autorepeat() -> bool:
+    """Whether the keyboard repeats the events of a held key."""
+    return False
+
+
+@pytest.fixture
 async def kbd(
-    hass: HomeAssistant, fake_input: FakeInput, mock_config_entry: MockConfigEntry
+    hass: HomeAssistant,
+    fake_input: FakeInput,
+    mock_config_entry: MockConfigEntry,
+    autorepeat: bool,
 ) -> MagicMock:
     """Set up the entry with its keyboard connected."""
-    kbd = fake_input.add(FAKE_DEVICE_REAL_PATH, FAKE_DEVICE_NAME, link=FAKE_DEVICE_PATH)
+    kbd = fake_input.add(
+        FAKE_DEVICE_REAL_PATH,
+        FAKE_DEVICE_NAME,
+        link=FAKE_DEVICE_PATH,
+        autorepeat=autorepeat,
+    )
     assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
     await fake_input.settle()
     return kbd
 
 
+@pytest.mark.parametrize(
+    "autorepeat",
+    [pytest.param(False, id="no_autorepeat"), pytest.param(True, id="autorepeat")],
+)
 @pytest.mark.usefixtures("kbd")
 async def test_entities(
     hass: HomeAssistant,
@@ -78,22 +108,84 @@ async def test_entities(
 
 
 @pytest.mark.parametrize(
-    ("key_events", "expected_event_types"),
+    ("autorepeat", "key_events", "expected_event_types"),
     [
         pytest.param(
+            False,
             [(KEY_A, KEY_DOWN), (KEY_A, KEY_UP)],
             [ButtonEventType.PRESS_START, ButtonEventType.PRESS_END],
             id="press_and_release",
         ),
+        # A device that does not declare its autorepeat has no long presses
         pytest.param(
+            False,
             [(KEY_A, KEY_DOWN), (KEY_A, KEY_HOLD), (KEY_A, KEY_HOLD), (KEY_A, KEY_UP)],
             [ButtonEventType.PRESS_START, ButtonEventType.PRESS_END],
-            id="autorepeat_ignored",
+            id="undeclared_autorepeat_ignored",
         ),
         pytest.param(
+            False,
             [(KEY_PLAYPAUSE, KEY_DOWN), (KEY_PLAYPAUSE, KEY_UP)],
             [],
             id="other_key_ignored",
+        ),
+        pytest.param(
+            True,
+            [(KEY_A, KEY_DOWN), (KEY_A, KEY_UP)],
+            [ButtonEventType.PRESS_START, ButtonEventType.PRESS_END],
+            id="short_press",
+        ),
+        pytest.param(
+            True,
+            [(KEY_A, KEY_DOWN), (KEY_A, KEY_HOLD), (KEY_A, KEY_HOLD), (KEY_A, KEY_UP)],
+            [
+                ButtonEventType.PRESS_START,
+                ButtonEventType.LONG_PRESS_START,
+                ButtonEventType.LONG_PRESS_END,
+            ],
+            id="long_press",
+        ),
+        pytest.param(
+            True,
+            [
+                (KEY_A, KEY_DOWN),
+                (KEY_A, KEY_HOLD),
+                (KEY_A, KEY_UP),
+                (KEY_A, KEY_DOWN),
+                (KEY_A, KEY_UP),
+            ],
+            [
+                ButtonEventType.PRESS_START,
+                ButtonEventType.LONG_PRESS_START,
+                ButtonEventType.LONG_PRESS_END,
+                ButtonEventType.PRESS_START,
+                ButtonEventType.PRESS_END,
+            ],
+            id="short_press_after_long_press",
+        ),
+        # The release of the hold was lost, so the next press starts over
+        pytest.param(
+            True,
+            [(KEY_A, KEY_DOWN), (KEY_A, KEY_HOLD), (KEY_A, KEY_DOWN), (KEY_A, KEY_UP)],
+            [
+                ButtonEventType.PRESS_START,
+                ButtonEventType.LONG_PRESS_START,
+                ButtonEventType.PRESS_START,
+                ButtonEventType.PRESS_END,
+            ],
+            id="release_lost_during_long_press",
+        ),
+        pytest.param(
+            True,
+            [
+                (KEY_A, KEY_DOWN),
+                (KEY_PLAYPAUSE, KEY_DOWN),
+                (KEY_PLAYPAUSE, KEY_HOLD),
+                (KEY_PLAYPAUSE, KEY_UP),
+                (KEY_A, KEY_UP),
+            ],
+            [ButtonEventType.PRESS_START, ButtonEventType.PRESS_END],
+            id="other_key_held",
         ),
     ],
 )
@@ -115,6 +207,88 @@ async def test_key_event_mapping(
         for event in state_changes
         if event.data["entity_id"] == KEY_A_ENTITY_ID
     ] == expected_event_types
+
+
+@pytest.mark.parametrize("autorepeat", [True])
+async def test_long_press_ends_with_the_connection(
+    hass: HomeAssistant, fake_input: FakeInput, kbd: MagicMock
+) -> None:
+    """Test a key held while the keyboard disconnects is not held afterwards."""
+    await fake_input.press(kbd, KEY_A, KEY_DOWN)
+    await fake_input.press(kbd, KEY_A, KEY_HOLD)
+    await fake_input.unplug(FAKE_DEVICE_REAL_PATH)
+    kbd = await fake_input.plug(
+        FAKE_DEVICE_REAL_PATH, FAKE_DEVICE_NAME, link=FAKE_DEVICE_PATH, autorepeat=True
+    )
+
+    await fake_input.press(kbd, KEY_A, KEY_UP)
+
+    state = hass.states.get(KEY_A_ENTITY_ID)
+    assert state is not None
+    assert (
+        state.attributes[EventEntityStateAttribute.EVENT_TYPE]
+        == ButtonEventType.PRESS_END
+    )
+
+
+def _event_types(hass: HomeAssistant) -> list[str]:
+    state = hass.states.get(KEY_A_ENTITY_ID)
+    assert state is not None
+    return state.attributes[EventEntityCapabilityAttribute.EVENT_TYPES]
+
+
+async def test_event_types_follow_the_connected_device(
+    hass: HomeAssistant, fake_input: FakeInput, mock_config_entry: MockConfigEntry
+) -> None:
+    """Test the long press types are only declared for a device with autorepeat."""
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await fake_input.settle()
+    assert _event_types(hass) == PRESS_EVENT_TYPES
+
+    await fake_input.plug(
+        FAKE_DEVICE_REAL_PATH, FAKE_DEVICE_NAME, link=FAKE_DEVICE_PATH, autorepeat=True
+    )
+    assert _event_types(hass) == ALL_EVENT_TYPES
+
+    # What the device last reported stands while it is disconnected
+    await fake_input.unplug(FAKE_DEVICE_REAL_PATH)
+    assert _event_types(hass) == ALL_EVENT_TYPES
+
+    await fake_input.plug(
+        FAKE_DEVICE_REAL_PATH, FAKE_DEVICE_NAME, link=FAKE_DEVICE_PATH
+    )
+    assert _event_types(hass) == PRESS_EVENT_TYPES
+
+
+@pytest.mark.parametrize(
+    "restored_event_types",
+    [
+        pytest.param(ALL_EVENT_TYPES, id="autorepeat"),
+        pytest.param(PRESS_EVENT_TYPES, id="no_autorepeat"),
+    ],
+)
+async def test_event_types_restored_until_the_device_connects(
+    hass: HomeAssistant,
+    fake_input: FakeInput,
+    mock_config_entry: MockConfigEntry,
+    restored_event_types: list[ButtonEventType],
+) -> None:
+    """Test the event types of a device that is not connected yet are restored."""
+    mock_restore_cache(
+        hass,
+        [
+            State(
+                KEY_A_ENTITY_ID,
+                STATE_UNAVAILABLE,
+                {EventEntityCapabilityAttribute.EVENT_TYPES: restored_event_types},
+            )
+        ],
+    )
+
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await fake_input.settle()
+
+    assert _event_types(hass) == restored_event_types
 
 
 async def test_key_types_only_filter_bus_events(
